@@ -17,9 +17,16 @@ import {
   Grid,
   Smartphone,
   CheckCircle2,
+  Lock,
+  Cpu,
+  Cloud,
+  ArrowRight,
+  TrendingDown,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Timestamp } from "@/app/types";
+
+const EVENT_COOLDOWN_MS = 8000;
 
 type AppViewMode = "grid" | "mobile";
 type MonitorMode = "live" | "normal" | "shoplift" | "collapse";
@@ -276,12 +283,22 @@ interface CctvTileProps {
   cam: CameraConfig;
   clockText: string;
   isSelected?: boolean;
+  cooldownSec?: number;
+  onThreatTrigger?: (camId: string) => void;
   onSelect: (cam: CameraConfig, snapshot: string | null, isThreatActive: boolean) => void;
 }
 
-function CctvTile({ cam, clockText, isSelected = false, onSelect }: CctvTileProps) {
+function CctvTile({
+  cam,
+  clockText,
+  isSelected = false,
+  cooldownSec = 0,
+  onThreatTrigger,
+  onSelect,
+}: CctvTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wasThreatRef = useRef(false);
   const [isThreatActive, setIsThreatActive] = useState(false);
 
   useEffect(() => {
@@ -292,6 +309,13 @@ function CctvTile({ cam, clockText, isSelected = false, onSelect }: CctvTileProp
       const elapsed = video ? video.currentTime : 0;
       const threatNow = elapsed >= 3;
       setIsThreatActive((prev) => (prev !== threatNow ? threatNow : prev));
+
+      if (threatNow && !wasThreatRef.current) {
+        wasThreatRef.current = true;
+        onThreatTrigger?.(cam.id);
+      } else if (!threatNow && wasThreatRef.current) {
+        wasThreatRef.current = false;
+      }
 
       if (canvas) {
         const rect = canvas.getBoundingClientRect();
@@ -320,7 +344,7 @@ function CctvTile({ cam, clockText, isSelected = false, onSelect }: CctvTileProp
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [cam]);
+  }, [cam, onThreatTrigger]);
 
   const borderClass = isThreatActive
     ? cam.severity === "CRITICAL"
@@ -361,6 +385,16 @@ function CctvTile({ cam, clockText, isSelected = false, onSelect }: CctvTileProp
         <span className="text-zinc-500 hidden lg:inline">|</span>
         <span className="text-zinc-300 hidden lg:inline shrink-0">{clockText}</span>
       </div>
+
+      {/* Bottom-Left Per-Camera Cooldown Lock */}
+      {cooldownSec > 0 && (
+        <div className="pointer-events-none absolute bottom-1.5 left-1.5 z-10">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-cyan-950/90 border border-cyan-400/60 text-cyan-200 backdrop-blur-sm shadow-sm">
+            <Lock className="w-2.5 h-2.5 text-cyan-300" />
+            COOLDOWN ACTIVE • ₹0 ({cooldownSec}s)
+          </span>
+        </div>
+      )}
 
       {/* Bottom-Right Status Badge */}
       <div className="pointer-events-none absolute bottom-1.5 right-1.5 z-10">
@@ -431,6 +465,10 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
   const [apiSavedPct, setApiSavedPct] = useState<number>(87);
   const [finopsNote, setFinopsNote] = useState<string>("FinOps Filter Active");
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [showRawStreamCost, setShowRawStreamCost] = useState<boolean>(false);
+  const [framesScanned, setFramesScanned] = useState<number>(1420);
+  const [cloudEscalations, setCloudEscalations] = useState<number>(85);
+  const [cooldownSecByCam, setCooldownSecByCam] = useState<Record<string, number>>({});
 
   const mobileVideoRef = useRef<HTMLVideoElement | null>(null);
   const mobileCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -448,6 +486,7 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
   const autoDispatchRef = useRef(true);
   const isMutedRef = useRef(false);
   const lastDispatchByCamRef = useRef<Record<string, number>>({});
+  const cooldownUntilByCamRef = useRef<Record<string, number>>({});
   const totalTicksRef = useRef(0);
   const skippedTicksRef = useRef(0);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -458,6 +497,48 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
+  }, []);
+
+  // Live 3-stage Edge FinOps telemetry ticker during demo playback
+  useEffect(() => {
+    const id = setInterval(() => {
+      setFramesScanned((prev) => prev + 6);
+    }, 500);
+    return () => clearInterval(id);
+  }, []);
+
+  // Per-camera 8-second cooldown countdown updater
+  useEffect(() => {
+    const id = setInterval(() => {
+      const now = Date.now();
+      const next: Record<string, number> = {};
+      let hasAny = false;
+      for (const [camId, until] of Object.entries(cooldownUntilByCamRef.current)) {
+        const remMs = until - now;
+        if (remMs > 0) {
+          next[camId] = Math.ceil(remMs / 1000);
+          hasAny = true;
+        }
+      }
+      setCooldownSecByCam((prev) => {
+        if (!hasAny && Object.keys(prev).length === 0) return prev;
+        return next;
+      });
+    }, 250);
+    return () => clearInterval(id);
+  }, []);
+
+  const startCameraCooldown = useCallback((camId: string) => {
+    const now = Date.now();
+    const currentUntil = cooldownUntilByCamRef.current[camId] ?? 0;
+    if (now < currentUntil) return false;
+    cooldownUntilByCamRef.current[camId] = now + EVENT_COOLDOWN_MS;
+    setCooldownSecByCam((prev) => ({
+      ...prev,
+      [camId]: Math.ceil(EVENT_COOLDOWN_MS / 1000),
+    }));
+    setCloudEscalations((prev) => prev + 1);
+    return true;
   }, []);
 
   useEffect(() => {
@@ -529,10 +610,19 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
     async (incident: IncidentCard, forceManual: boolean) => {
       const now = Date.now();
       const last = lastDispatchByCamRef.current[incident.cameraId] ?? 0;
-      if (!forceManual && (!autoDispatchRef.current || now - last < 15000)) {
+      const cooldownUntil = cooldownUntilByCamRef.current[incident.cameraId] ?? 0;
+      if (
+        !forceManual &&
+        (!autoDispatchRef.current || now < cooldownUntil || now - last < EVENT_COOLDOWN_MS)
+      ) {
         return;
       }
       lastDispatchByCamRef.current[incident.cameraId] = now;
+      cooldownUntilByCamRef.current[incident.cameraId] = now + EVENT_COOLDOWN_MS;
+      setCooldownSecByCam((prev) => ({
+        ...prev,
+        [incident.cameraId]: Math.ceil(EVENT_COOLDOWN_MS / 1000),
+      }));
 
       if (typeof navigator !== "undefined" && "vibrate" in navigator) {
         navigator.vibrate([300, 100, 300]);
@@ -596,6 +686,7 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
     (cam: CameraConfig, snapshot: string | null, _isThreatActive: boolean) => {
       setSpotlightCam(cam);
       setSpotlightSnapshot(snapshot);
+      startCameraCooldown(cam.id);
 
       const newIncident: IncidentCard = {
         id: `${cam.id}-${Date.now()}`,
@@ -610,7 +701,7 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
       };
       addIncidentCard(newIncident, autoDispatchRef.current);
     },
-    [addIncidentCard]
+    [addIncidentCard, startCameraCooldown]
   );
 
   // Spotlight modal bounding-box loop
@@ -1013,6 +1104,152 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
         </div>
       </div>
 
+      {/* Edge FinOps Funnel (Scalability Proof) */}
+      <section
+        aria-label="Edge FinOps Funnel"
+        className="relative z-20 pointer-events-auto rounded-xl bg-gradient-to-br from-zinc-950 via-zinc-950 to-emerald-950/20 border border-zinc-800/90 p-3.5 space-y-3 shadow-lg"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold">
+              <TrendingDown className="w-3.5 h-3.5" />
+              Edge FinOps Funnel (Scalability Proof)
+            </span>
+            <span className="text-xs text-zinc-400">
+              Why HawkWatch never streams 1 FPS blindly to the cloud
+            </span>
+          </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setShowRawStreamCost((prev) => !prev)}
+            className={`h-8 px-3 text-xs font-semibold gap-1.5 transition-colors ${
+              showRawStreamCost
+                ? "border-red-500/70 bg-red-950/40 text-red-200 hover:bg-red-950/60"
+                : "border-emerald-500/60 bg-emerald-950/35 text-emerald-200 hover:bg-emerald-950/55"
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            Show Raw Stream Cost vs. HawkWatch Edge Cost
+          </Button>
+        </div>
+
+        {/* Live 3-Stage Frame Filtering Counter */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          {/* Stage 1 */}
+          <div className="relative rounded-lg bg-zinc-900/90 border border-zinc-800 p-3 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200">
+                <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                Stage 1 — Edge Motion Gate
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-semibold">
+                Local ₹0
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between gap-2 font-mono text-xs pt-0.5">
+              <span className="text-zinc-300">
+                Frames Scanned:{" "}
+                <strong className="text-white tabular-nums">
+                  {framesScanned.toLocaleString()}
+                </strong>
+              </span>
+              <span className="text-emerald-400 font-semibold flex items-center gap-1">
+                <ArrowRight className="w-3 h-3" />
+                Static Skipped: 85%
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+              <div className="h-full w-[85%] bg-emerald-500 rounded-full" />
+            </div>
+          </div>
+
+          {/* Stage 2 */}
+          <div className="relative rounded-lg bg-zinc-900/90 border border-zinc-800 p-3 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200">
+                <Activity className="w-3.5 h-3.5 text-cyan-400" />
+                Stage 2 — Zone &amp; Posture Trigger
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 font-mono text-[10px] font-semibold">
+                Local ₹0
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between gap-2 font-mono text-xs pt-0.5">
+              <span className="text-zinc-300">
+                Motion Events:{" "}
+                <strong className="text-white tabular-nums">
+                  {Math.round(framesScanned * 0.15).toLocaleString()}
+                </strong>
+              </span>
+              <span className="text-cyan-300 font-semibold">
+                Normal Walks Filtered: 9%
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+              <div className="h-full w-[9%] bg-cyan-400 rounded-full" />
+            </div>
+          </div>
+
+          {/* Stage 3 */}
+          <div className="relative rounded-lg bg-zinc-900/90 border border-amber-500/30 p-3 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200">
+                <Cloud className="w-3.5 h-3.5 text-amber-400" />
+                Stage 3 — Cloud VLM Escalations
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-mono text-[10px] font-semibold">
+                512px / 35KB
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between gap-2 font-mono text-xs pt-0.5 flex-wrap">
+              <span className="text-amber-300 font-semibold">
+                Only 6% Sent to Gemini ({cloudEscalations.toLocaleString()})
+              </span>
+              <span className="text-emerald-300 font-bold">
+                Est. Cost: ₹14/cam/month
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+              <div className="h-full w-[6%] bg-amber-400 rounded-full" />
+            </div>
+          </div>
+        </div>
+
+        {/* Raw Stream Cost vs HawkWatch Edge Cost Comparison Banner */}
+        <div
+          className={`rounded-lg border px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs transition-colors ${
+            showRawStreamCost
+              ? "bg-red-950/35 border-red-500/60 text-red-100"
+              : "bg-emerald-950/30 border-emerald-500/50 text-emerald-100"
+          }`}
+        >
+          {showRawStreamCost ? (
+            <>
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                <span>Naive 1 FPS Cloud Streaming:</span>
+              </div>
+              <div className="font-mono text-xs font-semibold text-red-200">
+                86,400 calls/day • ~₹2,400/cam/month (Unscalable)
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-2 font-semibold">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>HawkWatch 3-Stage Edge Gate:</span>
+              </div>
+              <div className="font-mono text-xs font-semibold text-emerald-200">
+                ~480 event calls/day • ~₹14/cam/month (99.4% Cost Reduction)
+              </div>
+            </>
+          )}
+        </div>
+      </section>
+
       {/* Main 70/30 Control Room Layout */}
       <div className="flex flex-col md:flex-row gap-4 items-start">
         {/* Left 70%: 6-Cam Grid or Live Mobile Cam */}
@@ -1027,6 +1264,8 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
                     cam={cam}
                     clockText={clockText}
                     isSelected={spotlightCam?.id === cam.id}
+                    cooldownSec={cooldownSecByCam[cam.id] ?? 0}
+                    onThreatTrigger={startCameraCooldown}
                     onSelect={handleTileSelect}
                   />
                 ))}
@@ -1038,6 +1277,8 @@ export default function HawkWatchMonitor({ onIncidentLogged }: HawkWatchMonitorP
                   cam={mobileSelectedCam}
                   clockText={clockText}
                   isSelected
+                  cooldownSec={cooldownSecByCam[mobileSelectedCam.id] ?? 0}
+                  onThreatTrigger={startCameraCooldown}
                   onSelect={handleTileSelect}
                 />
                 <div className="relative z-20 pointer-events-auto flex items-center gap-1.5 overflow-x-auto pb-1">
